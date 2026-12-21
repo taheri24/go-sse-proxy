@@ -2,13 +2,12 @@
 package main
 
 import (
-	"io"
+	"context"
 	"log"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
-	"context"
 	"os"
 	"strings"
 	"time"
@@ -16,94 +15,120 @@ import (
 
 func main() {
 	source := strings.TrimSpace(os.Getenv("PROXY_SOURCE"))
+	sourceIP := strings.TrimSpace(os.Getenv("PROXY_SOURCE_IP"))
+
 	if source == "" {
 		log.Fatal("PROXY_SOURCE environment variable is required")
 	}
 
 	target, err := url.Parse(source)
-	if err != nil {
-		log.Fatalf("Invalid PROXY_SOURCE: %v", err)
+	if err != nil ||
+		target.Hostname() == "" ||
+		(target.Scheme != "http" && target.Scheme != "https") {
+		log.Fatal("PROXY_SOURCE must be a valid HTTP/HTTPS URL")
 	}
 
-	if target.Scheme != "http" && target.Scheme != "https" {
-		log.Fatal("PROXY_SOURCE must use http or https")
+	if sourceIP != "" && net.ParseIP(sourceIP) == nil {
+		log.Fatal("PROXY_SOURCE_IP must be a valid IPv4 or IPv6 address")
 	}
 
-	proxy := httputil.NewSingleHostReverseProxy(target)
+	dialer := &net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
 
-	// Customize the transport for streaming and long-lived connections.
-	proxy.Transport = &http.Transport{
+	transport := &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
-		DialContext: (&netDialer).DialContext,
-		ForceAttemptHTTP2: true,
-		MaxIdleConns: 100,
-		MaxIdleConnsPerHost: 100,
-		IdleConnTimeout: 90 * time.Second,
-		TLSHandshakeTimeout: 10 * time.Second,
+
+		DialContext: func(
+			ctx context.Context,
+			network string,
+			address string,
+		) (net.Conn, error) {
+			if sourceIP == "" {
+				return dialer.DialContext(ctx, network, address)
+			}
+
+			host, port, err := net.SplitHostPort(address)
+			if err != nil {
+				return nil, err
+			}
+
+			if strings.EqualFold(host, target.Hostname()) {
+				address = net.JoinHostPort(sourceIP, port)
+			}
+
+			return dialer.DialContext(ctx, network, address)
+		},
+
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   100,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
 
-	// Preserve the original Host header if needed by upstream.
-	proxy.Director = func(req *http.Request) {
-		originalHost := req.Host
+	proxy := &httputil.ReverseProxy{
+		Transport: transport,
 
-		req.URL.Scheme = target.Scheme
-		req.URL.Host = target.Host
-		req.Host = target.Host
+		Rewrite: func(req *httputil.ProxyRequest) {
+			req.SetURL(target)
+			req.SetXForwarded()
+		},
 
-		// Preserve the original request path and query.
-		_ = originalHost
-	}
+		ModifyResponse: func(resp *http.Response) error {
+			if strings.Contains(
+				strings.ToLower(resp.Header.Get("Content-Type")),
+				"text/event-stream",
+			) {
+				resp.Header.Set("Cache-Control", "no-cache")
+				resp.Header.Set("X-Accel-Buffering", "no")
+			}
 
-	// Avoid response buffering and preserve SSE headers.
-	proxy.ModifyResponse = func(resp *http.Response) error {
-		resp.Header.Del("Content-Length")
+			return nil
+		},
 
-		if strings.Contains(
-			resp.Header.Get("Content-Type"),
-			"text/event-stream",
+		ErrorHandler: func(
+			w http.ResponseWriter,
+			r *http.Request,
+			err error,
 		) {
-			resp.Header.Set("Cache-Control", "no-cache")
-			resp.Header.Set("X-Accel-Buffering", "no")
-		}
+			log.Printf("Proxy error: %v", err)
+			http.Error(w, "Bad Gateway", http.StatusBadGateway)
+		},
 
-		return nil
+		// Immediately flush streaming responses, including SSE.
+		FlushInterval: -1,
 	}
-
-	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
-		log.Printf("Proxy error: %v", err)
-		http.Error(w, "Bad Gateway", http.StatusBadGateway)
-	}
-
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		proxy.ServeHTTP(w, r)
-	})
 
 	server := &http.Server{
 		Addr:              ":8080",
-		Handler:           handler,
+		Handler:           proxy,
 		ReadHeaderTimeout: 10 * time.Second,
 
-		// Do not impose a write timeout on long-lived SSE streams.
+		// Required for long-lived SSE connections.
 		WriteTimeout: 0,
+
 		IdleTimeout: 120 * time.Second,
 	}
 
-	log.Printf("Proxy listening on :8080 -> %s", source)
+	log.Println("===================================")
+	log.Println("          Go SSE Proxy")
+	log.Println("===================================")
+	log.Printf("Listening:  %s", server.Addr)
+	log.Printf("Upstream:   %s", target.String())
 
-	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	if sourceIP != "" {
+		log.Printf("Upstream IP: %s", sourceIP)
+	} else {
+		log.Println("Upstream IP: DNS resolution")
+	}
+
+	log.Println("===================================")
+
+	if err := server.ListenAndServe(); err != nil &&
+		err != http.ErrServerClosed {
 		log.Fatal(err)
 	}
 }
-
-// Custom dialer with connection timeout.
-var netDialer = struct {
-	DialContext func(ctx context.Context, network, address string) (net.Conn, error)
-}{
-	DialContext: (&net.Dialer{
-		Timeout:   10 * time.Second,
-		KeepAlive: 30 * time.Second,
-	}).DialContext,
-}
-
-var _ = io.Discard
